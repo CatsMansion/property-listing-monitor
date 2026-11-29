@@ -3,6 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- 不进搜索引擎：页面本身可以正常被打开（微信预览要靠抓取），只是要求不要收录。
+     真正挡住陌生人的是链接上的 sharecode，这两条是万一 token 被贴到公开地方的兜底。 -->
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet,noimageindex">
+<!-- 点出去时不要把本页地址（含 sharecode）当 Referer 送给 allhomes / REA：
+     源站的统计里一旦出现同一个来源域反复跳转，那是最容易被发现的线索。 -->
+<meta name="referrer" content="no-referrer">
 <!-- __TITLE__ / __DESC__ are filled by monitor.py: link previews in WeChat are
      built server-side, so the runtime document.title below is not enough. -->
 <title>__TITLE__</title>
@@ -40,7 +46,26 @@
   .stat.d .n{color:var(--drop)} .stat.k .n{color:var(--unk)}
   .stat.g .n{color:#0d9488}
 
+  /* bedroom selector: a single segmented control, because "which bedroom
+     count" is the one dimension that changes what the whole page means */
+  .tabs{display:inline-flex;background:#e9ebef;border-radius:11px;padding:4px;
+    gap:3px;margin:20px 0 0;max-width:100%;overflow-x:auto;scrollbar-width:none}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{border:0;background:transparent;color:var(--sub);font:inherit;font-size:13.5px;
+    padding:7px 15px;border-radius:8px;cursor:pointer;white-space:nowrap;
+    display:flex;align-items:center;gap:7px;transition:.15s;user-select:none}
+  .tab:hover{color:var(--ink)}
+  .tab.on{background:var(--card);color:var(--ink);font-weight:600;
+    box-shadow:0 1px 3px rgba(17,24,39,.11)}
+  .tab .c{font-size:11.5px;color:#9aa1ad;font-variant-numeric:tabular-nums;font-weight:500}
+  .tab.on .c{color:var(--accent)}
+  .note{font-size:12.5px;color:var(--sub);background:var(--card);
+    border:1px solid var(--line);border-radius:10px;padding:9px 12px;
+    margin:12px 0 0;line-height:1.65}
+
   .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
+  .bar.types{margin-bottom:10px}
+  .blab{font-size:12px;color:#9aa1ad;white-space:nowrap;padding:0 1px}
   .chips{display:flex;gap:7px;flex-wrap:wrap}
   .chip{border:1px solid var(--line);background:var(--card);color:var(--sub);
     padding:7px 13px;border-radius:999px;font-size:13px;cursor:pointer;
@@ -106,6 +131,10 @@
     h1{font-size:20px;gap:8px}
     .sub{font-size:12.5px;gap:4px 10px}
     .stats{grid-template-columns:repeat(3,1fr);gap:8px;margin:16px 0 14px}
+    .tabs{margin-top:14px;width:100%;justify-content:space-between}
+    .tab{flex:1;justify-content:center;padding:6px 8px;font-size:12.5px;gap:5px}
+    .tab .c{font-size:11px}
+    .note{font-size:12px;padding:8px 10px;margin-top:10px}
     /* min-width:0 lets the nowrap label actually ellipsis instead of
        stretching its grid column and pushing the page past the viewport */
     .stat{min-width:0;padding:11px 10px;border-radius:10px}
@@ -121,6 +150,8 @@
       scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px}
     .chips::-webkit-scrollbar{display:none}
     .chip{flex:0 0 auto;padding:6px 11px;font-size:12.5px}
+    /* the label costs a whole line once .bar stacks; "全部类型" already says it */
+    .blab{display:none}
     #q,#sort{width:100%}
     .row{grid-template-columns:1fr;padding:12px 13px;gap:4px}
     .addr{font-size:14.5px}
@@ -152,9 +183,17 @@
     </div>
   </header>
 
+  <div class="tabs" id="tabs" role="tablist" aria-label="卧室数"></div>
+  <div class="note" id="note" hidden></div>
+
   <div class="warn" id="warn" hidden></div>
 
   <div class="stats" id="stats"></div>
+
+  <div class="bar types">
+    <span class="blab">类型</span>
+    <div class="chips" id="types"></div>
+  </div>
 
   <div class="bar">
     <div class="chips" id="chips"></div>
@@ -177,6 +216,9 @@
     · 同一套房在两个站都登了会合并成一行，标「双源」并给出两个链接；价格取能证明在预算内的那一个。<br>
     · 两家都不支持按卧室/卫生间筛（allhomes 参数被忽略，REA 只认路径里的卧室段、会丢掉卫浴段），
       所以卧卫一律由本工具<b>本地过滤</b>。<br>
+    · 顶部<b>卧室档位</b>可切 1 / 2 / 3+ 房。默认的 3+ 房是主监控档位，带「新上 / 降价」跟踪和详情页补全；
+      1 房和 2 房来自同一份 allhomes 抓取结果（它的卧室筛选本来就没生效，数据是齐的），
+      strata 金额<b>按需分批补抓</b>（每次运行有上限，读过缓存 30 天），「估值」不补。<br>
     · <b>固定价</b> = 报价或区间上限 ≤ $700k；<b>起价</b> = 「$659,000+」这种下限，能谈但有涨的余地；
       <b>价格待核实</b> = 拍卖 / 议价 / 未公开价。<br>
     · 这类房源<b>没有中介指导价</b>（实测 52 套里 52 套的 priceGuide 都是空，页面自己写着
@@ -198,60 +240,300 @@ const money = n => n ? '$' + n.toLocaleString('en-AU') : '';
 const short = n => n ? '$' + Math.round(n / 1000) + 'k' : '—';
 const cfg = DATA.config;
 $('#ttl').textContent = cfg.title || '房源监测';
-document.title = (cfg.title || '房源监测') +
-  ` · ${cfg.min_beds}房${cfg.min_baths}卫 · ≤$${Math.round(cfg.max_price / 1000)}k`;
-$('#cond').textContent =
-  `${cfg.min_beds}+ 房 · ${cfg.min_baths}+ 卫 · ≤ $${cfg.max_price.toLocaleString('en-AU')}` +
-  (cfg.states && cfg.states.length ? ' · 仅 ' + cfg.states.join(' / ')
-                                   : ' · 不限州');
 $('#gen').textContent = DATA.generatedAt;
 
-const s = DATA.stats;
-$('#stats').innerHTML = [
-  ['', s.total, '符合条件房源'],
-  ['a', s.fixed, '固定价 / 区间'],
-  ['g', s.guide, '起价（$X+）'],
-  ['k', s.unknown, '价格待核实'],
-  ['w', s.new, '本次新上'],
-  ['d', s.priceDrops, '降价'],
-].map(([c, n, l]) => `<div class="stat ${c}"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
+// ---- bedroom tabs ---------------------------------------------------------
+// Only the "3+" segment is the watched segment: it carries cross-run tracking
+// (new / price drop) and detail-page enrichment (AVM, strata). The 1 and 2 bed
+// segments are taken from the same allhomes crawl — allhomes ignores its own
+// bedroom filter — so they are complete but un-enriched.
+const BED_TABS = [['1', '1 房'], ['2', '2 房'], ['3', `${cfg.min_beds}+ 房`]];
+const TRACKED = '3';
+let bed = localStorage.getItem('plm_bed') || TRACKED;
+if (!BED_TABS.some(([k]) => k === bed)) bed = TRACKED;
 
-if (DATA.meta && DATA.meta.rea_ok === false) {
-  const n = s.stale || 0;
+const isTracked = () => bed === TRACKED;
+const bedMinBaths = () => (isTracked() ? cfg.min_baths : 1);
+const bedLabel = () => (isTracked() ? `${cfg.min_beds}+` : bed);
+
+function bedItems() {
+  const mb = bedMinBaths();
+  return DATA.items.filter(i => isTracked()
+    ? ((i.beds || 0) >= cfg.min_beds && (i.baths || 0) >= mb)
+    : (i.beds === +bed && (i.baths || 0) >= mb));
+}
+
+// "New" = first seen within the last NEW_DAYS calendar days, today included.
+// It used to mean "added by the most recent run", which read 0 for most of the
+// day whenever the crawler ran twice (the second run has nothing to add) while
+// the list was in fact full of fresh stock. firstSeen ships with every tracked
+// row, so the window is decided client-side and survives re-renders.
+const NEW_DAYS = 3;
+const NEW_SINCE = (() => {
+  const d = new Date();
+  d.setDate(d.getDate() - (NEW_DAYS - 1));
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+    + '-' + String(d.getDate()).padStart(2, '0');
+})();
+const isNewNow = i => !!i.firstSeen && i.firstSeen >= NEW_SINCE;
+
+function computeStats(items) {
+  const n = f => items.filter(f).length;
+  return {
+    total: items.length,
+    fixed: n(i => i.bucket === 'fixed'),
+    guide: n(i => i.bucket === 'guide'),
+    unknown: n(i => i.bucket === 'unknown'),
+    reach: n(i => i.est && i.est.lo <= cfg.max_price),
+    dual: n(i => (i.sources || []).length > 1),
+    act: n(i => i.state === 'ACT'),
+    stale: n(i => i.stale),
+    strataKnown: n(i => i.strata),
+    strataChecked: n(i => i.strataChecked),
+    new: isTracked() ? n(i => isNewNow(i)) : 0,
+    priceDrops: isTracked() ? n(i => i.oldPrice) : 0,
+    dropped: DATA.stats.dropped,
+  };
+}
+
+let s = null;
+
+const CARDS = [
+  ['', 'total', '符合条件房源'],
+  ['a', 'fixed', '固定价 / 区间'],
+  ['g', 'guide', '起价（$X+）'],
+  ['k', 'unknown', '价格待核实'],
+  ['w', 'new', `近 ${NEW_DAYS} 天上新`, 1],
+  ['d', 'priceDrops', '降价', 1],
+];
+
+function paintTabs() {
+  // Counts come from the payload, not from DATA.items: on the published build
+  // the 1/2-bed rows live in a sibling lowbed.json and are not loaded yet.
+  const count = k => {
+    if (DATA.bedCounts && DATA.bedCounts[k] != null) return DATA.bedCounts[k];
+    return k === TRACKED
+      ? DATA.items.filter(i => (i.beds || 0) >= cfg.min_beds
+                            && (i.baths || 0) >= cfg.min_baths).length
+      : DATA.items.filter(i => i.beds === +k && (i.baths || 0) >= 1).length;
+  };
+  const box = $('#tabs');
+  // Build once, then only move the highlight: rebuilding on every switch
+  // detaches the buttons under the pointer, so a quick second click lands on
+  // a node that no longer exists.
+  if (!box.children.length) {
+    box.innerHTML = BED_TABS.map(([k, label]) =>
+      `<button class="tab" data-b="${k}" role="tab">${label}`
+      + `<span class="c">${count(k)}</span></button>`).join('');
+  }
+  [...box.children].forEach(el => {
+    const on = el.dataset.b === bed;
+    el.classList.toggle('on', on);
+    el.setAttribute('aria-selected', String(on));
+  });
+}
+
+function paintStats() {
+  // On the tracked tab a zero is information ("nothing new today"), so all six
+  // cards stay. On a 1/2-bed tab the zeros are structural — 起价 can only come
+  // from a detail page this build never fetches — so those cards are dropped
+  // rather than shown as a permanent 0.
+  $('#stats').innerHTML = CARDS
+    .filter(([, k, , trackedOnly]) => (trackedOnly
+      ? isTracked()
+      : (isTracked() || k === 'total' || !!s[k])))
+    .map(([c, k, l]) =>
+      `<div class="stat ${c}"><div class="n">${s[k]}</div><div class="l">${l}</div></div>`)
+    .join('');
+}
+
+function paintWarn() {
   const w = $('#warn');
+  if (!(DATA.meta && DATA.meta.rea_ok === false)) { w.hidden = true; return; }
+  const n = s.stale || 0;
   w.hidden = false;
   w.innerHTML = '<b>realestate.com.au 这次没抓到</b>（Kasada 风控，不是代码问题）。'
     + (n ? `页面上 ${n} 套 REA 房源沿用的是上一次的数据，标了「REA 未更新」。` : '')
     + '「双源」统计本次不完整。';
 }
 
+function paintCond() {
+  $('#cond').textContent =
+    `${bedLabel()} 房 · ${bedMinBaths()}+ 卫 · ≤ $${cfg.max_price.toLocaleString('en-AU')}` +
+    (cfg.states && cfg.states.length ? ' · 仅 ' + cfg.states.join(' / ')
+                                     : ' · 不限州');
+  document.title = (cfg.title || '房源监测')
+    + ` · ${bedLabel()}房${bedMinBaths()}卫 · ≤$${Math.round(cfg.max_price / 1000)}k`;
+}
+
+function paintNote() {
+  const el = $('#note');
+  if (isTracked()) { el.hidden = true; return; }
+  el.hidden = false;
+  const total = s.total;
+  // Report "checked X / amount found Y": after the backfill nearly every detail
+  // page has been read, so what varies is whether the ad states a levy at all.
+  const cov = total ? `已查 ${s.strataChecked}/${total} 套，其中 ${s.strataKnown} 套读到金额` : '';
+  el.innerHTML = `<b>${bed} 房</b>是补充档位：直接取自同一份 allhomes 抓取结果`
+    + `（allhomes 会忽略自己的卧室筛选，所以这份数据本来就齐全）。`
+    + `strata 金额是按需补抓的${cov ? `——${cov}` : ''}：`
+    + `显示「—」的是查过、广告里没写；留空的是还没轮到。`
+    + `读过的页面缓存 30 天，新上房源每次运行最多补几十个。`
+    + `「估值」不补，所以这一档没有估值行；也不维护「新上 / 降价」`
+    + `（这两项只在 ${cfg.min_beds}+ 房档位跟踪）。`;
+}
+
 const FILTERS = [
-  ['all', '全部'], ['new', '新上'], ['drop', '降价'],
-  ['fixed', '固定价'], ['guide', '起价'], ['unknown', '价格待核实'],
-  ['reach', '估值够得着'],
-  ['dual', '双源都收录'], ['act', '仅 ACT'],
+  ['all', '全部', 'total'],
+  ['new', `近 ${NEW_DAYS} 天`, 'new', 1], ['drop', '降价', 'priceDrops', 1],
+  ['fixed', '固定价', 'fixed'], ['guide', '起价', 'guide'],
+  ['unknown', '价格待核实', 'unknown'],
+  ['reach', '估值够得着', 'reach'],
+  ['dual', '双源都收录', 'dual'], ['act', '仅 ACT', 'act'],
 ];
 // #reach / #unknown … makes a filtered view bookmarkable
 const initial = (location.hash || '').slice(1);
 let filter = FILTERS.some(([k]) => k === initial) ? initial : 'all';
-$('#chips').innerHTML = FILTERS.map(([k, n]) => {
-  const c = k === 'all' ? s.total
-    : k === 'new' ? s.new
-    : k === 'drop' ? s.priceDrops
-    : k === 'fixed' ? s.fixed
-    : k === 'guide' ? s.guide
-    : k === 'unknown' ? s.unknown
-    : k === 'reach' ? s.reach
-    : k === 'dual' ? DATA.items.filter(i => (i.sources || []).length > 1).length
-    : DATA.items.filter(i => i.state === 'ACT').length;
-  return `<div class="chip${k === filter ? ' on' : ''}" data-k="${k}">${n}<span class="c">${c}</span></div>`;
-}).join('');
+
+// ---- property type -------------------------------------------------------
+// A second, independent axis: "only houses" is a different question from
+// "only fixed-price", so the two AND together instead of sharing one state.
+// Studio / Duplex / Villa / unlabelled all land in 其他 rather than growing a
+// chip each — they are 25 listings in 1,002 and would outnumber the real ones.
+const TYPES = ['Apartment', 'Unit', 'Townhouse', 'House'];
+const OTHER_TYPE = '__other';
+let typeFilter = 'all';
+const typeOf = i => TYPES.indexOf(i.type) >= 0 ? i.type : OTHER_TYPE;
+
+function paintTypes() {
+  const items = bedItems();
+  const cnt = { all: items.length };
+  TYPES.forEach(t => { cnt[t] = 0; });
+  cnt[OTHER_TYPE] = 0;
+  items.forEach(i => { cnt[typeOf(i)] += 1; });
+
+  // Same rule as the bucket chips: never offer a chip that opens an empty list.
+  const rows = [['all', '全部类型']]
+    .concat(TYPES.map(t => [t, t]), [[OTHER_TYPE, '其他']])
+    .filter(([k]) => k === 'all' || cnt[k]);
+  if (!rows.some(([k]) => k === typeFilter)) typeFilter = 'all';
+
+  $('#types').innerHTML = rows.map(([k, l]) =>
+    `<div class="chip${k === typeFilter ? ' on' : ''}" data-t="${k}"`
+    + (k === OTHER_TYPE ? ' title="Studio / Duplex / Villa / 类型未标注"' : '')
+    + `>${l}<span class="c">${cnt[k]}</span></div>`).join('');
+}
+
+function paintChips() {
+  // Drop any chip that would open an empty list. The obvious case is
+  // "估值够得着 0" on a 1/2-bed tab, where no AVM was ever fetched — but the
+  // same is true of "起价 0" there, because a "+" price only ever comes from a
+  // detail page this build never fetches.
+  const list = FILTERS.filter(([k, , sk, trackedOnly]) => {
+    if (trackedOnly && !isTracked()) return false;
+    return k === 'all' || !!s[sk];
+  });
+  if (!list.some(([k]) => k === filter)) filter = 'all';
+  $('#chips').innerHTML = list.map(([k, l, sk]) =>
+    `<div class="chip${k === filter ? ' on' : ''}" data-k="${k}">${l}`
+    + `<span class="c">${s[sk]}</span></div>`).join('');
+}
+
+function paint() {
+  s = computeStats(bedItems());
+  paintTabs();
+  paintStats();
+  paintWarn();
+  paintCond();
+  paintNote();
+  paintChips();
+  paintTypes();
+  draw();
+}
+
+// ---- lazy 1/2-bed document ------------------------------------------------
+// On the published build those rows are ~3x the 3+ tab and live in a sibling
+// lowbed.json. One shared promise covers both "prefetch after first paint" and
+// "user clicked the tab before it arrived", so the file is never fetched twice.
+let lowState = DATA.lowbedExternal ? 'idle' : 'done';
+let lowPromise = null;
+
+// The share host gates every asset behind ?sharecode=, so a bare relative
+// fetch 403s. Carry the token the page itself was opened with.
+const SHARE = new URLSearchParams(location.search).get('sharecode') || '';
+const sharePath = p => SHARE
+  ? p + (p.indexOf('?') >= 0 ? '&' : '?') + 'sharecode=' + encodeURIComponent(SHARE)
+  : p;
+
+function loadLow() {
+  if (!DATA.lowbedExternal) { lowState = 'done'; return Promise.resolve(); }
+  if (lowPromise) return lowPromise;
+  lowState = 'loading';
+  lowPromise = fetch(sharePath('./lowbed.json'))
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(d => {
+      DATA.items = DATA.items.concat(d.items || []);
+      lowState = 'done';
+    })
+    .catch(err => {
+      lowState = 'error';
+      lowPromise = null;             // let the next click retry
+      throw err;
+    });
+  return lowPromise;
+}
+
+function activate(next) {
+  bed = next;
+  try { localStorage.setItem('plm_bed', bed); } catch (_) {}
+  if (isTracked() || lowState === 'done') { paint(); return; }
+
+  paintTabs();                     // the clicked tab goes active immediately
+  $('#stats').innerHTML = '';      // don't flash 3+ numbers under a 1-bed tab
+  $('#chips').innerHTML = '';
+  $('#types').innerHTML = '';
+  $('#list').innerHTML = '<div class="empty">正在加载 1/2 房产…</div>';
+  // A cold sandbox can take 20s+ for the first byte (measured 28s once). Saying
+  // nothing for that long reads as broken, so own it after a few seconds.
+  const slow = setTimeout(() => {
+    if (bed === TRACKED || !$('#list').textContent.includes('正在加载')) return;
+    $('#list').innerHTML = '<div class="empty">正在加载 1/2 房产…<br>'
+      + '<span style="font-size:12.5px;color:#9aa1ad">链接刚被唤醒时会慢十几秒，'
+      + '不是卡死</span></div>';
+  }, 4000);
+  loadLow()
+    .then(() => { clearTimeout(slow); if (!isTracked()) paint(); })
+    .catch(err => {
+      clearTimeout(slow);
+      bed = TRACKED;               // an empty page is worse than the wrong tab
+      paint();
+      const el = $('#note');
+      el.hidden = false;
+      el.innerHTML = `1/2 房数据加载失败（${err.message}），已退回 `
+        + `${cfg.min_beds}+ 房档位。请确认 <code>lowbed.json</code> 与本页在同一目录。`;
+    });
+}
+
+$('#tabs').addEventListener('click', e => {
+  const b = e.target.closest('.tab');
+  if (!b || b.dataset.b === bed) return;
+  activate(b.dataset.b);
+});
 
 $('#chips').addEventListener('click', e => {
   const c = e.target.closest('.chip');
   if (!c) return;
   filter = c.dataset.k;
-  document.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === c));
+  // scope to this chip row: a document-wide querySelectorAll would also
+  // un-highlight the type row, which holds its own selection
+  c.parentElement.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === c));
+  draw();
+});
+$('#types').addEventListener('click', e => {
+  const c = e.target.closest('.chip');
+  if (!c) return;
+  typeFilter = c.dataset.t;
+  c.parentElement.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === c));
   draw();
 });
 $('#q').addEventListener('input', draw);
@@ -259,8 +541,8 @@ $('#sort').addEventListener('change', draw);
 
 function visible() {
   const q = $('#q').value.trim().toLowerCase();
-  let out = DATA.items.filter(i => {
-    if (filter === 'new' && !i.isNew) return false;
+  let out = bedItems().filter(i => {
+    if (filter === 'new' && !isNewNow(i)) return false;
     if (filter === 'drop' && !i.oldPrice) return false;
     if (filter === 'fixed' && i.bucket !== 'fixed') return false;
     if (filter === 'guide' && i.bucket !== 'guide') return false;
@@ -268,6 +550,7 @@ function visible() {
     if (filter === 'reach' && !(i.est && i.est.lo <= cfg.max_price)) return false;
     if (filter === 'dual' && (i.sources || []).length < 2) return false;
     if (filter === 'act' && i.state !== 'ACT') return false;
+    if (typeFilter !== 'all' && typeOf(i) !== typeFilter) return false;
     if (q && !(i.addr + ' ' + i.suburb).toLowerCase().includes(q)) return false;
     return true;
   });
@@ -287,7 +570,9 @@ function visible() {
     if (mode === 'price') return (a.priceNum ?? 9e9) - (b.priceNum ?? 9e9);
     if (mode === 'strata') return byStrata(a, b, false);
     if (mode === 'strata-desc') return byStrata(a, b, true);
-    if (mode === 'new') return (b.isNew - a.isNew) || a.suburb.localeCompare(b.suburb);
+    // newest first by actual first-seen date, not by a yes/no flag
+    if (mode === 'new') return (b.firstSeen || '').localeCompare(a.firstSeen || '')
+      || a.suburb.localeCompare(b.suburb);
     return a.suburb.localeCompare(b.suburb) || (a.priceNum ?? 9e9) - (b.priceNum ?? 9e9);
   });
   return out;
@@ -326,13 +611,14 @@ function draw() {
   }
   $('#list').innerHTML = rows.map(i => {
     const tags = [];
-    if (i.isNew) tags.push('<span class="tag n">新上</span>');
+    if (isNewNow(i)) tags.push('<span class="tag n">新上</span>');
     if (i.oldPrice) tags.push(`<span class="tag d">↓ 降价</span>`);
     if (i.bucket === 'unknown') tags.push('<span class="tag u">价格待核实</span>');
     if (i.bucket === 'guide') tags.push('<span class="tag g">起价</span>');
     if (i.est && i.est.lo <= cfg.max_price)
       tags.push('<span class="tag r">估值够得着</span>');
-    tags.push(`<span class="tag t">${i.type}</span>`);
+    // the type tag is redundant once the list is filtered down to one type
+    if (typeFilter === 'all' && i.type) tags.push(`<span class="tag t">${i.type}</span>`);
     const srcs = i.sources || [];
     if (srcs.length > 1) {
       const label = srcs.map(s => s === 'rea' ? 'REA' : 'allhomes').join(' + ');
@@ -344,15 +630,15 @@ function draw() {
       tags.push(`<span class="tag s">价格来自 ${who}</span>`);
     }
     const alt = (i.urls || []).filter(u => u.url !== i.url);
-    return `<div class="row${i.isNew ? ' isnew' : ''}">
+    return `<div class="row${isNewNow(i) ? ' isnew' : ''}">
       <div>
-        <div class="addr"><a href="${i.url}" target="_blank" rel="noopener">${i.addr}</a></div>
+        <div class="addr"><a href="${i.url}" target="_blank" rel="noopener noreferrer">${i.addr}</a></div>
         <div class="meta">
           <span>${i.beds} 房</span><span class="sep">·</span>
           <span>${i.baths} 卫</span>${i.parking ? `<span class="sep">·</span><span>${i.parking} 车位</span>` : ''}
           <span class="sep">·</span><span>${i.suburb} ${i.state}</span>
           ${tags.join('')}
-          ${alt.map(u => `<a class="alt" href="${u.url}" target="_blank" rel="noopener">在 ${u.source === 'rea' ? 'REA' : 'allhomes'} 上看</a>`).join('')}
+          ${alt.map(u => `<a class="alt" href="${u.url}" target="_blank" rel="noopener noreferrer">在 ${u.source === 'rea' ? 'REA' : 'allhomes'} 上看</a>`).join('')}
         </div>
       </div>
       <div class="ratio">${ratioCell(i)}</div>
@@ -364,7 +650,14 @@ function draw() {
     </div>`;
   }).join('');
 }
-draw();
+// A remembered 1/2-bed tab needs its document before the first paint.
+if (isTracked() || lowState === 'done') paint(); else activate(bed);
+
+// Warm the 1/2-bed document once the first paint is done. It is 23 KB gzipped
+// and nobody looks at the 3+ tab for less than a second, so by the time a tab
+// switch happens the rows are usually already in memory — on a cold sandbox the
+// alternative is a 20s wait that looks like a hang.
+if (DATA.lowbedExternal) setTimeout(() => { loadLow().catch(() => {}); }, 800);
 </script>
 </body>
 </html>

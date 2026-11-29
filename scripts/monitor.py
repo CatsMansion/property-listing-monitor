@@ -86,6 +86,11 @@ DEFAULTS = {
     "min_baths": 2,
     "states": [],                # [] = every state; e.g. ["ACT", "NSW"]
     "range_tolerance": 0.15,
+    # The 1/2-bed tabs are un-enriched by default: their detail pages are ~920
+    # extra fetches (~24 min). This caps how many are read per run so a scheduled
+    # run stays short while still filling the backlog a bit every day; a one-off
+    # run with a big number clears it in one go (cached pages are skipped).
+    "lowbed_enrich": 80,
     "rea": {
         "enabled": True,
         # Path slug from realestate.com.au: filter on the site, then copy the
@@ -128,6 +133,10 @@ def load_config():
     ap.add_argument("--no-rea", action="store_true")
     ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--render-only", action="store_true")
+    ap.add_argument("--enrich-lowbed", type=int, default=DEFAULTS["lowbed_enrich"],
+                    help="how many 1/2-bed detail pages to fetch this run "
+                         "(0 = none; cached pages are skipped, so a big number "
+                         "just means \"clear the backlog\")")
     a = ap.parse_args()
 
     if a.max_price:
@@ -534,13 +543,18 @@ def load_strata_cache():
     return {}
 
 
-def enrich_strata(rows, cache) -> int:
+def enrich_strata(rows, cache, limit=None) -> int:
     """Read the strata levy out of each allhomes detail page.
 
     There is no structured field for this - the number only exists in the
     agent's prose (see scripts/strata.py). Rows whose ad copy states no figure
     are cached as misses so the next run doesn't re-fetch them, and they show
     a blank cell rather than a zero.
+
+    A *failed* fetch is not a miss: caching it would claim "this ad has no levy"
+    for STRATA_TTL (30 days) when all that happened was one network hiccup, and
+    a 900-page run is exactly where hiccups happen. Failures are simply not
+    written, so the next run retries them.
     """
     now = time.time()
     urls = {}
@@ -556,18 +570,34 @@ def enrich_strata(rows, cache) -> int:
 
     if not urls:
         return 0
-    log(f"从 {len(urls)} 个详情页读 strata…")
-    n = 0
-    for url, r in urls.items():
+    todo = list(urls.items())
+    if limit is not None and limit < len(todo):
+        todo = todo[:limit]
+    log(f"从 {len(todo)} 个详情页读 strata"
+        + (f"（另有 {len(urls) - len(todo)} 个留到下次）" if len(todo) < len(urls) else "…"))
+
+    n = failed = 0
+    for i, (url, r) in enumerate(todo, 1):
         html = fetch(url, tries=2)
-        q, raw = extract_strata(html) if html else (None, None)
-        cache[url] = {"q": q, "raw": raw, "at": now}
-        if q:
-            r["strata"] = {"q": q, "raw": raw}
-            n += 1
+        if html is None:
+            failed += 1
+        else:
+            q, raw = extract_strata(html)
+            cache[url] = {"q": q, "raw": raw, "at": now}
+            if q:
+                r["strata"] = {"q": q, "raw": raw}
+                n += 1
         time.sleep(0.2)
+        # Flush periodically: a 900-page run must not lose everything if it is
+        # interrupted halfway (or rate-limited into a crash).
+        if i % 40 == 0:
+            with open(STRATA_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False, indent=0)
+            log(f"  …{i}/{len(todo)}，已读到 {n} 个金额，失败 {failed}")
     with open(STRATA_CACHE_FILE, "w", encoding="utf-8") as f:
         json.dump(cache, f, ensure_ascii=False, indent=0)
+    if failed:
+        log(f"  ! {failed} 个页面没抓到，未写入缓存，下次会重试")
     return n
 
 
@@ -667,6 +697,33 @@ def diff(confirmed, unknown, state, carry_missing=False):
     return {"new": new_ids, "dropped": dropped_ids, "price_drops": price_changes}
 
 
+def _changes_from_state(state, rows):
+    """Rebuild the last run's change set from state.json alone.
+
+    diff() is the authority, but it is destructive: it folds the run into
+    `state` and forgets which ids were new. What it leaves behind is first_seen
+    (stamped on insert) and price_history[].at, both carrying the same run
+    timestamp — so the last run is recoverable as long as it was the only run
+    that day. Fallback for current.json files written before the change set was
+    persisted."""
+    last = (state.get("last_run") or "")[:10]
+    if not last:
+        return {"new": [], "dropped": [], "price_drops": []}
+    ids = {r["id"] for r in rows}
+    new, drops = [], []
+    for lid, e in state.get("listings", {}).items():
+        if lid not in ids:
+            continue
+        if (e.get("first_seen") or "")[:10] == last:
+            new.append(lid)
+        for h in e.get("price_history") or []:
+            if (h.get("at") or "")[:10] != last:
+                continue
+            if h.get("from") and h.get("to") and h["to"] < h["from"]:
+                drops.append([lid, h["from"]])
+    return {"new": new, "dropped": [], "price_drops": drops}
+
+
 def money(v):
     return f"${v:,.0f}" if v else None
 
@@ -686,7 +743,94 @@ def _fmt_addr(r):
     return f"{street}, {suburb} {tail}".strip()
 
 
-def render(confirmed, unknown, changes, meta, state):
+def lowbed_candidates(rows, cfg):
+    """The raw 1/2-bed rows worth showing, before any item shaping.
+
+    Split out of pick_lowbed so the enrichment pass can fetch detail pages for
+    exactly this set instead of all ~1,200 raw 1/2-bed rows (most of which are
+    over budget or not dwellings).
+    """
+    ceiling = cfg["max_price"] * (1 + cfg.get("range_tolerance", 0.15))
+    states = cfg.get("states") or []
+    out = []
+    for r in rows:
+        if r.get("beds") not in (1, 2):
+            continue
+        if not matches(r, cfg["max_price"], 1, 1):
+            continue
+        if states and r.get("state") not in states:
+            continue
+        # Development landing pages ("Mona - MONA - ...") are not dwellings.
+        if re.search(r"\s[-–]\s", r.get("address") or ""):
+            continue
+        hi = r.get("price_high")
+        if hi is not None and hi > ceiling:
+            continue
+        out.append(r)
+    return out
+
+
+def pick_lowbed(rows, cfg):
+    """Items for the 1- and 2-bedroom tabs.
+
+    allhomes ignores the bedroom filter, so its crawl already contains every
+    bedroom count; the main classify() pass narrows to min_beds/min_baths. This
+    pulls the 1- and 2-bed rows out of that same raw crawl so the page can offer
+    a bedroom selector without a second scrape.
+
+    Detail pages (strata, AVM) are not fetched here — that is an explicit,
+    capped pass in main() — so whatever is already in the strata cache is
+    reused and the rest renders as "—".
+    """
+    out = []
+    try:
+        strata_cache = load_strata_cache()
+    except Exception:
+        strata_cache = {}
+    for r in lowbed_candidates(rows, cfg):
+        beds = r.get("beds")
+        within = within_budget(r, cfg["max_price"])
+        bucket = (("guide" if (r.get("price_raw") or "").rstrip().endswith("+")
+                   else "fixed") if within else "unknown")
+        url = _allhomes_url(r) or r.get("url") or ""
+        cached = strata_cache.get(url) if url else None
+        strata = ({"q": cached["q"], "raw": cached.get("raw", "")}
+                  if cached and cached.get("q") else None)
+        ratio, bound = strata_ratio({**r, "strata": strata})
+        out.append({
+            "id": "low:" + (r.get("id") or url),
+            "addr": _fmt_addr(r),
+            "street": r.get("street") or "",
+            "suburb": r.get("suburb") or "",
+            "state": r.get("state") or "",
+            "price": r.get("price_raw") or "价格未公开",
+            "priceNum": r.get("price_num"),
+            "beds": beds,
+            "baths": r.get("baths"),
+            "parking": r.get("parking"),
+            "type": r.get("prop_type") or "—",
+            "url": url,
+            "sources": [r.get("source", "allhomes")],
+            "urls": [{"source": r.get("source", "allhomes"), "url": url}],
+            "priceFrom": None,
+            "est": None,
+            "bucket": bucket,
+            "strata": strata,
+            # "checked" means we actually read that page, even if it named no
+            # figure — that is what separates "—" from a blank cell.
+            "strataChecked": cached is not None,
+            "stale": False,
+            "ratio": ratio,
+            "ratioBound": bound,
+            "isNew": False,
+            "oldPrice": None,
+            "firstSeen": "",
+        })
+    out.sort(key=lambda x: (x["priceNum"] or 9e9, x["suburb"]))
+    return out
+
+
+def render(confirmed, unknown, lowbed, changes, meta, state):
     now = datetime.now(AEST).strftime("%Y-%m-%d %H:%M AEDT")
     new_set = set(changes["new"])
     drop_map = {r["id"]: old for r, old in changes["price_drops"]}
@@ -726,50 +870,110 @@ def render(confirmed, unknown, changes, meta, state):
                 "firstSeen": first_seen.get(r["id"], "")[:10],
             })
 
-    n_new = len([i for i in items if i["isNew"]])
-    n_drop = len(drop_map)
-    n_fixed = sum(1 for i in items if i["bucket"] == "fixed")
-    n_guide = sum(1 for i in items if i["bucket"] == "guide")
-    n_unk = len(unknown)
-    # auctions whose valuation still *could* land under budget
-    n_stale = sum(1 for i in items if i["stale"])
-    n_reach = sum(1 for i in items
-                  if i["bucket"] == "unknown" and i["est"]
-                  and i["est"]["lo"] <= CONFIG["max_price"])
+    items.extend(lowbed or [])
 
-    payload = {
-        "generatedAt": now,
-        "config": {k: v for k, v in CONFIG.items() if k != "_args"},
-        "meta": meta,
-        "stats": {"total": len(items), "fixed": n_fixed, "guide": n_guide,
-                  "unknown": n_unk, "new": n_new,
-                  "reach": n_reach, "stale": n_stale,
-                  "dropped": len(changes["dropped"]), "priceDrops": n_drop},
-        "items": items,
+    # Baked stats describe the default bedroom tab (3+ bed / 2+ bath) so the
+    # numbers match what opens first; the page recomputes them per tab.
+    def _is_default(i):
+        return (i.get("beds") or 0) >= 3 and (i.get("baths") or 0) >= 2
+
+    default_items = [i for i in items if _is_default(i)]
+    low_items = [i for i in items if not _is_default(i)]
+    stats = {
+        "total": len(default_items),
+        "fixed": sum(1 for i in default_items if i["bucket"] == "fixed"),
+        "guide": sum(1 for i in default_items if i["bucket"] == "guide"),
+        "unknown": sum(1 for i in default_items if i["bucket"] == "unknown"),
+        "new": sum(1 for i in default_items if i["isNew"]),
+        "reach": sum(1 for i in default_items
+                     if i["bucket"] == "unknown" and i["est"]
+                     and i["est"]["lo"] <= CONFIG["max_price"]),
+        "stale": sum(1 for i in default_items if i["stale"]),
+        "dropped": len(changes["dropped"]),
+        "priceDrops": sum(1 for i in default_items if i["oldPrice"]),
+    }
+    bed_counts = {
+        "1": sum(1 for i in low_items if i.get("beds") == 1),
+        "2": sum(1 for i in low_items if i.get("beds") == 2),
+        "3": len(default_items),
     }
 
     # Static head: WeChat and every other link unfurler read these without
     # running JavaScript, so the title has to be baked in, not set at runtime.
-    title = (f'{CONFIG["title"]} · {CONFIG["min_beds"]}房{CONFIG["min_baths"]}卫'
+    title = (f'{CONFIG["title"]} · 1/2/3+房'
              f' · ≤${CONFIG["max_price"] / 1000:.0f}k')
-    desc = (f'{len(items)} 套符合条件（allhomes + realestate.com.au）·'
-            f' 固定价 {n_fixed} / 起价 {n_guide} / 待核实 {n_unk}'
-            f' · 含 strata 占价比与「新上 / 降价」标记')
+    desc = (f'{stats["total"]} 套 3+房2+卫符合条件（allhomes + realestate.com.au）·'
+            f' 可切换 1/2/3+ 房 · 固定价 {stats["fixed"]} / 起价 {stats["guide"]}'
+            f' / 待核实 {stats["unknown"]} · 含 strata 占价比与「新上 / 降价」标记')
 
     with open(TEMPLATE, encoding="utf-8") as f:
         tpl = f.read()
-    html = (tpl.replace("__TITLE__", title)
-               .replace("__DESC__", desc)
-               .replace("/*__DATA__*/null", json.dumps(payload, ensure_ascii=False)))
+
+    def _no_ad_text(seq):
+        """Drop strata.raw — the verbatim sentence copied out of the ad.
+
+        Locally it is useful ("Fee: $2,633 per quarter" explains an odd
+        percentage), but on a public page it serves no purpose: it is a
+        word-for-word reproduction of someone else's listing copy, and the most
+        quotable fingerprint of where these numbers came from.
+        """
+        out = []
+        for i in seq:
+            if i.get("strata"):
+                i = {**i, "strata": {"q": i["strata"]["q"]}}
+            out.append(i)
+        return out
+
+    def build(inline_low: bool) -> tuple[str, dict]:
+        payload = {
+            "generatedAt": now,
+            "config": {k: v for k, v in CONFIG.items() if k != "_args"},
+            "meta": meta,
+            "stats": stats,
+            "bedCounts": bed_counts,
+            "lowbedExternal": bool(low_items) and not inline_low,
+            "items": items if inline_low else _no_ad_text(default_items),
+        }
+        html = (tpl.replace("__TITLE__", title)
+                   .replace("__DESC__", desc)
+                   .replace("/*__DATA__*/null",
+                            json.dumps(payload, ensure_ascii=False)))
+        return html, payload
+
+    # The local copy stays one self-contained file: index.html opened straight
+    # off disk cannot fetch a sibling JSON (file:// blocks it), and locally the
+    # extra bytes cost nothing.
+    html, payload = build(inline_low=True)
     with open(HTML_FILE, "w", encoding="utf-8") as f:
         f.write(html)
 
-    # Publishable snapshot: one self-contained file, no data/ dumps, no scripts.
-    # This is the directory that gets uploaded, so the share link never exposes
-    # the raw crawl or the Python source.
+    # Publishable snapshot: same page, but the 1/2-bed rows move to a sibling
+    # lowbed.json fetched the first time someone switches tab. They are ~3x the
+    # 3+ tab, and the link opens on 3+, so first paint stays ~180KB not ~800KB.
     os.makedirs(SHARE_DIR, exist_ok=True)
+    share_html, _ = build(inline_low=False)
     with open(os.path.join(SHARE_DIR, "index.html"), "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(share_html)
+
+    # Wire form: only the keys the renderer reads. A lowbed record's other
+    # fields (est, isNew, oldPrice, firstSeen, …) are constants, and 900 rows
+    # repeating them is pure weight. strata.raw is dropped here as well — it is
+    # the verbatim ad sentence, which has no business on a public page.
+    wire = []
+    for i in low_items:
+        row = {k: i[k] for k in ("addr", "suburb", "state", "price", "priceNum",
+                                 "beds", "baths", "parking", "type", "url",
+                                 "bucket", "ratio", "ratioBound")
+               if i.get(k) is not None}
+        if i.get("strataChecked"):
+            # Only when true: absent already reads as false, and "we read that
+            # page and it named no levy" is what separates "—" from a blank cell.
+            row["strataChecked"] = True
+        if i.get("strata"):
+            row["strata"] = {"q": i["strata"]["q"]}
+        wire.append(row)
+    with open(os.path.join(SHARE_DIR, "lowbed.json"), "w", encoding="utf-8") as f:
+        json.dump({"items": wire}, f, ensure_ascii=False)
     return payload
 
 
@@ -782,12 +986,28 @@ def main():
         with open(CURRENT_FILE, encoding="utf-8") as f:
             cur = json.load(f)
         state = load_state()
-        empty = {"new": [], "dropped": [], "price_drops": []}
+        # --render-only must reproduce the run that produced this data, not a
+        # blank slate: it used to pass an empty change set, so any template edit
+        # silently rebuilt the page with 新上/降价 zeroed (it ate the 6 listings
+        # the 13:13 run had just found).
+        by_id = {r["id"]: r for r in cur["confirmed"] + cur["unknown"]}
+        raw = cur.get("changes")
+        if raw is None:
+            raw = _changes_from_state(state, by_id.values())
+            log("current.json 没存变更记录，按 state 里的首次发现时间还原")
+        changes = {
+            "new": [i for i in raw.get("new", []) if i in by_id],
+            "dropped": raw.get("dropped", []),
+            "price_drops": [(by_id[i], old) for i, old in raw.get("price_drops", [])
+                            if i in by_id],
+        }
         # keep the crawl metadata so --render-only still tells the truth about
         # which sources answered on the run that produced this data
         meta = cur.get("meta") or {"total_on_site": "?", "pages": 0}
-        p = render(cur["confirmed"], cur["unknown"], empty, meta, state)
-        log(f"已按现有数据重绘看板：{p['stats']['total']} 套")
+        p = render(cur["confirmed"], cur["unknown"], cur.get("lowbed", []),
+                   changes, meta, state)
+        log(f"已按现有数据重绘看板：{p['stats']['total']} 套"
+            f"（新上 {p['stats']['new']} · 降价 {p['stats']['priceDrops']}）")
         return p
 
     ts = datetime.now(AEST).strftime("%H:%M:%S")
@@ -796,6 +1016,18 @@ def main():
     rows, meta = crawl(CONFIG["search_cap"])
     rows = dedupe(rows)
     log(f"allhomes 解析到 {len(rows)} 条（去重后）")
+
+    # 1/2-bed rows for the bedroom selector — taken from the same crawl, so no
+    # second search. Their detail pages are a separate, capped pass (~1.4s each,
+    # ~900 of them), which is why it is a flag and not part of every run.
+    if CONFIG["_args"].enrich_lowbed:
+        cands = lowbed_candidates(rows, CONFIG)
+        n = enrich_strata(cands, load_strata_cache(),
+                          limit=CONFIG["_args"].enrich_lowbed)
+        if n:
+            log(f"1/2 房补到 strata 金额 {n} 套")
+    lowbed = pick_lowbed(rows, CONFIG)
+    log(f"其中 1/2 房候选 {len(lowbed)} 套（供卧室选择器）")
 
     rea_rows, rea_ok = ([], False)
     if CONFIG["rea"]["enabled"]:
@@ -894,10 +1126,20 @@ def main():
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
     with open(CURRENT_FILE, "w", encoding="utf-8") as f:
-        json.dump({"confirmed": confirmed, "unknown": unknown, "meta": meta},
+        # The change set is persisted with the rows because --render-only
+        # re-renders from this file alone; without it a template edit rebuilds
+        # the page with 新上/降价 zeroed and nobody notices until it ships.
+        json.dump({"confirmed": confirmed, "unknown": unknown, "lowbed": lowbed,
+                   "meta": meta,
+                   "changes": {
+                       "new": changes["new"],
+                       "price_drops": [[r["id"], old]
+                                       for r, old in changes["price_drops"]],
+                       "dropped": [e.get("url") or "" for e in changes["dropped"]],
+                   }},
                   f, ensure_ascii=False, indent=1)
 
-    payload = render(confirmed, unknown, changes, meta, state)
+    payload = render(confirmed, unknown, lowbed, changes, meta, state)
 
     st = payload["stats"]
     log(f"本次：新增 {st['new']} · 降价 {st['priceDrops']} · 下架 {st['dropped']} · 在售 {st['total']}")
